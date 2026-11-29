@@ -2,6 +2,9 @@ package com.example;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.sql.Connection;
@@ -9,9 +12,12 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
@@ -166,7 +172,27 @@ public class Main {
     }
 
     public static void sendToSlack(String webhook, Record record) throws IOException, InterruptedException {
+        String text = record.getUpdate();
 
+        Map<String, Object> words = Map.of("type", "mrkdwn", "text", text);
+        Map<String, Object> statusWords = Map.of("type", "mrkdwn", "text", record.getStatus());
+
+        Map<String, Object> statusBlock = Map.of("type", "section", "text", statusWords);
+        Map<String, Object> textBlock = Map.of("type", "section", "text", words);
+        Map<String, Object> imageBlock = Map.of("type", "image", "image_url", record.getImage(), "alt_text", "Item Image");
+        Map<String, Object> divider = Map.of("type", "divider");
+
+        Map<String, Object> body = Map.of("text", text, "blocks", List.of(divider, statusBlock, divider, textBlock, imageBlock));
+
+        String json = new ObjectMapper().writeValueAsString(body);
+
+        HttpClient client = HttpClient.newHttpClient();
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(webhook)).header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json)).build();
+
+        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+
+        System.out.println(response.statusCode() + " " + response.body());
     }
 
     public static class Record {
@@ -192,29 +218,33 @@ public class Main {
         public String getUpdate() {
             StringBuilder sb = new StringBuilder();
 
-            if (isNewItem) {
-                sb.append("NEW ITEM ADDED!\n");
-            } else {
-                sb.append("ITEM UPDATE\n");
-            }
-
-            sb.append(name + "\n");
+            sb.append("*" + name + "*\n");
 
             if (oldPrice != null) {
-                sb.append("Price: " + oldPrice + " -> " + price + "stamps\n");
+                sb.append("Price: ~" + oldPrice + "~ -> *" + price + "* stamps\n");
             } else {
-                sb.append("Price: " + price + "stamps\n");
+                sb.append("Price: *" + price + "* stamps\n");
             }
 
-            sb.append("Region: " + region + "\n");
+            sb.append("Region: *" + region + "*\n");
 
             if (oldImage != null) {
-                sb.append(oldImage + " -> " + image + "\n");
-            } else {
-                sb.append(image);
+                sb.append("Image Updated");
             }
 
             return sb.toString();
+        }
+
+        public String getImage() {
+            return image;
+        }
+
+        public String getStatus() {
+            if (isNewItem) {
+                return ":new: *NEW ITEM ADDED!*\n";
+            } else {
+                return ":pencil2: *ITEM UPDATE*\n";
+            }
         }
     }
 }
