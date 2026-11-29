@@ -1,20 +1,46 @@
 package com.example;
 
 import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import com.microsoft.playwright.Browser;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+
+import io.github.cdimascio.dotenv.Dotenv;
 
 public class Main {
 
     public static void main(String[] args) throws IOException {
-        try (Playwright playwright = Playwright.create()) {
+
+        Dotenv dotenv = Dotenv.configure().ignoreIfMissing().load();
+        String dbUrl = dotenv.get("DB_URL");
+
+        try (Playwright playwright = Playwright.create(); Connection connection = DriverManager.getConnection(dbUrl);) {
+
             Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(false));
-            Page page = browser.newPage();
+
+            Browser.NewContextOptions options = new Browser.NewContextOptions();
+
+            if (Files.exists(Paths.get("auth.json"))) {
+                options.setStorageStatePath(Paths.get("auth.json"));
+            }
+
+            BrowserContext context = browser.newContext(options);
+            Page page = context.newPage();
+
             page.navigate("https://embassy.hackclub.com/me/shop");
 
             System.out.println("Sign In");
@@ -28,8 +54,78 @@ public class Main {
 
             page.context().storageState(new BrowserContext.StorageStateOptions().setPath(Paths.get("auth.json")));
 
+            String checkStatement = "SELECT * FROM items WHERE name = ? and region = ?";
+            String insertStatement = "INSERT INTO items (name,price,image,region) VALUES (?,?,?,?)";
+            String updatePriceStatement = "UPDATE items SET price = ? WHERE name = ? AND region = ?";
+            String updateImageStatement = "UPDATE items SET image = ? WHERE name = ? AND region = ?";
+
+            Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
+            cards.first().waitFor();
+
+            try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement)) {
+                for (Locator card : cards.all()) {
+                    String label = card.getAttribute("aria-label");
+                    String name = card.locator("span.leading-tight").innerText();
+
+                    Matcher matcher = Pattern.compile("([\\d,]+) stamps?").matcher(label);
+                    int price = -1;
+
+                    if (matcher.find()) {
+                        price = Integer.parseInt(matcher.group(1));
+                    }
+
+                    String src = card.locator("img").getAttribute("src");
+                    String image = URI.create(page.url()).resolve(src).toString();
+
+                    select.setString(1, name);
+                    select.setString(2, "India");
+
+                    try (ResultSet result = select.executeQuery()) {
+                        if (result.next()) {
+                            int storedPrice = result.getInt("price");
+                            String storedImage = result.getString("image");
+
+                            if (price != storedPrice) {
+                                System.out.println("New price : " + price + ", Old price: " + storedPrice);
+
+                                updatePrice.setInt(1, price);
+                                updatePrice.setString(2, name);
+                                updatePrice.setString(3, "India");
+
+                                updatePrice.executeUpdate();
+                            }
+
+                            if (!image.equals(storedImage)) {
+                                System.out.println("Image changed");
+
+                                updateImage.setString(1, image);
+                                updateImage.setString(2, name);
+                                updateImage.setString(3, "India");
+
+                                updateImage.executeUpdate();
+                            }
+                        } else {
+
+                            System.out.println("New item is added");
+
+                            insert.setString(1, name);
+                            insert.setInt(2, price);
+                            insert.setString(3, image);
+                            insert.setString(4, "India");
+
+                            insert.executeUpdate();
+                        }
+                    }
+
+                    System.out.println(name + " | " + price);
+                    System.out.println(image);
+                }
+            }
+
             System.out.println("Press enter to close");
             System.in.read();
+        } catch (SQLException e) {
+            System.out.println("Database connection error + " + e.getMessage());
         }
     }
 }
