@@ -23,10 +23,11 @@ import io.github.cdimascio.dotenv.Dotenv;
 
 public class Main {
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws IOException, InterruptedException {
 
         Dotenv dotenv = Dotenv.configure().ignoreIfMissing().load();
         String dbUrl = dotenv.get("DB_URL");
+        String webhook = dotenv.get("SLACK_WEBHOOK_URL");
 
         try (Playwright playwright = Playwright.create(); Connection connection = DriverManager.getConnection(dbUrl);) {
 
@@ -59,73 +60,161 @@ public class Main {
             String updatePriceStatement = "UPDATE items SET price = ? WHERE name = ? AND region = ?";
             String updateImageStatement = "UPDATE items SET image = ? WHERE name = ? AND region = ?";
 
-            Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
-            cards.first().waitFor();
+            while (true) {
 
-            try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement)) {
-                for (Locator card : cards.all()) {
-                    String label = card.getAttribute("aria-label");
-                    String name = card.locator("span.leading-tight").innerText();
+                page.reload();
 
-                    Matcher matcher = Pattern.compile("([\\d,]+) stamps?").matcher(label);
-                    int price = -1;
+                if (!page.url().startsWith("https://embassy.hackclub.com/me/shop")) {
+                    break;
+                }
 
-                    if (matcher.find()) {
-                        price = Integer.parseInt(matcher.group(1));
-                    }
+                Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
+                cards.first().waitFor();
 
-                    String src = card.locator("img").getAttribute("src");
-                    String image = URI.create(page.url()).resolve(src).toString();
+                try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement)) {
+                    for (Locator card : cards.all()) {
+                        String label = card.getAttribute("aria-label");
+                        String name = card.locator("span.leading-tight").innerText();
 
-                    select.setString(1, name);
-                    select.setString(2, "India");
+                        Matcher matcher = Pattern.compile("([\\d,]+) stamps?").matcher(label);
+                        int price = -1;
 
-                    try (ResultSet result = select.executeQuery()) {
-                        if (result.next()) {
-                            int storedPrice = result.getInt("price");
-                            String storedImage = result.getString("image");
+                        if (matcher.find()) {
+                            price = Integer.parseInt(matcher.group(1));
+                        }
 
-                            if (price != storedPrice) {
-                                System.out.println("New price : " + price + ", Old price: " + storedPrice);
+                        String src = card.locator("img").getAttribute("src");
+                        String image = URI.create(page.url()).resolve(src).toString();
 
-                                updatePrice.setInt(1, price);
-                                updatePrice.setString(2, name);
-                                updatePrice.setString(3, "India");
+                        select.setString(1, name);
+                        select.setString(2, "India");
 
-                                updatePrice.executeUpdate();
+                        try (ResultSet result = select.executeQuery()) {
+                            if (result.next()) {
+                                int storedPrice = result.getInt("price");
+                                String storedImage = result.getString("image");
+
+                                boolean isPriceUpdated = false;
+                                boolean isImageUpdated = false;
+
+                                if (price != storedPrice) {
+                                    System.out.println("New price : " + price + ", Old price: " + storedPrice);
+
+                                    updatePrice.setInt(1, price);
+                                    updatePrice.setString(2, name);
+                                    updatePrice.setString(3, "India");
+
+                                    updatePrice.executeUpdate();
+
+                                    isPriceUpdated = true;
+                                }
+
+                                if (!image.equals(storedImage)) {
+                                    System.out.println("Image changed");
+
+                                    updateImage.setString(1, image);
+                                    updateImage.setString(2, name);
+                                    updateImage.setString(3, "India");
+
+                                    updateImage.executeUpdate();
+
+                                    isImageUpdated = true;
+                                }
+
+                                if (isPriceUpdated && isImageUpdated) {
+                                    System.out.println("Both price and image updated");
+                                    Record record = new Record(name, price, "India", image, false, storedPrice, storedImage);
+                                    sendToSlack(webhook, record);
+                                } else if (isPriceUpdated) {
+                                    System.out.println("Price alone updated");
+                                    Record record = new Record(name, price, "India", image, false, storedPrice, null);
+                                    sendToSlack(webhook, record);
+                                } else if (isImageUpdated) {
+                                    System.out.println("Image alone updated");
+                                    Record record = new Record(name, price, "India", image, false, null, storedImage);
+                                    sendToSlack(webhook, record);
+                                } else {
+                                    System.out.println("No update observed for " + name);
+                                }
+
+                            } else {
+
+                                System.out.println("New item is added");
+
+                                insert.setString(1, name);
+                                insert.setInt(2, price);
+                                insert.setString(3, image);
+                                insert.setString(4, "India");
+
+                                insert.executeUpdate();
+
+                                Record record = new Record(name, price, "India", image, true, null, null);
+                                sendToSlack(webhook, record);
                             }
-
-                            if (!image.equals(storedImage)) {
-                                System.out.println("Image changed");
-
-                                updateImage.setString(1, image);
-                                updateImage.setString(2, name);
-                                updateImage.setString(3, "India");
-
-                                updateImage.executeUpdate();
-                            }
-                        } else {
-
-                            System.out.println("New item is added");
-
-                            insert.setString(1, name);
-                            insert.setInt(2, price);
-                            insert.setString(3, image);
-                            insert.setString(4, "India");
-
-                            insert.executeUpdate();
                         }
                     }
-
-                    System.out.println(name + " | " + price);
-                    System.out.println(image);
                 }
+                System.out.println("Waiting for timeout");
+                page.waitForTimeout(300000);
             }
 
-            System.out.println("Press enter to close");
-            System.in.read();
+            // System.out.println("Press enter to close");
+            // System.in.read();
         } catch (SQLException e) {
             System.out.println("Database connection error + " + e.getMessage());
+        }
+    }
+
+    public static void sendToSlack(String webhook, Record record) throws IOException, InterruptedException {
+
+    }
+
+    public static class Record {
+
+        private String name;
+        private Integer price;
+        private String region;
+        private String image;
+        private boolean isNewItem = false;
+        private Integer oldPrice;
+        private String oldImage;
+
+        Record(String name, Integer price, String region, String image, boolean isNewItem, Integer oldPrice, String oldImage) {
+            this.name = name;
+            this.price = price;
+            this.region = region;
+            this.image = image;
+            this.isNewItem = isNewItem;
+            this.oldPrice = oldPrice;
+            this.oldImage = oldImage;
+        }
+
+        public String getUpdate() {
+            StringBuilder sb = new StringBuilder();
+
+            if (isNewItem) {
+                sb.append("NEW ITEM ADDED!\n");
+            } else {
+                sb.append("ITEM UPDATE\n");
+            }
+
+            sb.append(name + "\n");
+
+            if (oldPrice != null) {
+                sb.append("Price: " + oldPrice + " -> " + price + "stamps\n");
+            } else {
+                sb.append("Price: " + price + "stamps\n");
+            }
+
+            sb.append("Region: " + region + "\n");
+
+            if (oldImage != null) {
+                sb.append(oldImage + " -> " + image + "\n");
+            } else {
+                sb.append(image);
+            }
+
+            return sb.toString();
         }
     }
 }
