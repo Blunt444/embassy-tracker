@@ -121,7 +121,7 @@ public class Main {
                                     isPriceUpdated = true;
                                 }
 
-                                if (!image.equals(storedImage)) {
+                                if (!imageKey(image).equals(imageKey(storedImage))) {
                                     System.out.println("Image changed");
 
                                     updateImage.setString(1, image);
@@ -197,6 +197,20 @@ public class Main {
         } catch (SQLException e) {
             System.out.println("Database connection error + " + e.getMessage());
         }
+    }
+
+    private static String imageKey(String link){
+        String query = URI.create(link).getRawQuery();
+
+        if(query != null){
+            for(String part : query.split("&")){
+                if(part.startsWith("url=")){
+                    return part.substring(4);
+                }
+            }
+        }
+
+        return link;
     }
 
     public static void sendToSlack(String webhook, Record record) throws IOException, InterruptedException {
