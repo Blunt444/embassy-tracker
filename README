@@ -1,0 +1,49 @@
+# Embassy Tracker
+This is an application built using vanilla **Java** to scrape the **Embassy Shop** (https://embassy.hackclub.com/me/shop).
+It looks for shop cards and gets all the available cards from **Indian** region using **Playwright**.
+
+The data are stored in **Supabase**. 
+
+## Prerequisites
+- Java 17 or later and Maven
+- A hack club account with access to the shop.
+- A supabase project and a slack webhook
+
+## How to run locally
+1. Clone the repo
+   ```bash
+   git clone https://github.com/Blunt444/embassy-tracker.git
+   ```
+
+2. Navigate to the root of the repo /embassy-tracker
+
+3. Create the table in the supabase SQL Editor:
+```sql
+   create table items (
+     name text not null,
+     price int not null default -1,
+     image text not null,
+     region text not null,
+     last_checked bigint,
+     primary key (name, region)
+   );
+   alter table items enable row level security;
+   ```
+
+4. Create a .env file in the /embassy-tracker level containing the following
+ ```dotenv
+   DB_URL=jdbc:postgresql://HOST:5432/postgres?user=YOUR_USER&password=YOUR_PASSWORD&sslmode=require
+   SLACK_WEBHOOK_URL=your_slack_webhook_url
+   ```
+
+5. Run the following command
+```bash
+   mvn compile exec:java "-Dexec.mainClass=com.example.Main"
+   ```
+
+6. On the first run, sign in in the browser window. Your session is saved to `auth.json` be careful not to leak it anywhere.
+
+> **Warning:** Never commit `.env` or `auth.json`. They give access to your database, Slack channel and Hack Club account.
+
+## License
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file.
