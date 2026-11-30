@@ -12,6 +12,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -62,9 +63,12 @@ public class Main {
             page.context().storageState(new BrowserContext.StorageStateOptions().setPath(Paths.get("auth.json")));
 
             String checkStatement = "SELECT * FROM items WHERE name = ? and region = ?";
-            String insertStatement = "INSERT INTO items (name,price,image,region) VALUES (?,?,?,?)";
+            String insertStatement = "INSERT INTO items (name,price,image,region,last_checked) VALUES (?,?,?,?,?)";
             String updatePriceStatement = "UPDATE items SET price = ? WHERE name = ? AND region = ?";
+            String updateLastCheckedStatement = "UPDATE items SET last_checked = ? WHERE name = ? AND region = ?";
             String updateImageStatement = "UPDATE items SET image = ? WHERE name = ? AND region = ?";
+            String lastCheckedNoUpdateStatement = "SELECT * FROM items WHERE region = ? AND last_checked IS DISTINCT FROM ?";
+            String deleteCardStatement = "DELETE FROM items WHERE name = ? AND region = ?";
 
             while (true) {
 
@@ -77,7 +81,9 @@ public class Main {
                 Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
                 cards.first().waitFor();
 
-                try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement)) {
+                long currentMs = Instant.now().toEpochMilli();
+
+                try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement); PreparedStatement lastCheckedNoUpdate = connection.prepareStatement(lastCheckedNoUpdateStatement); PreparedStatement deleteCard = connection.prepareStatement(deleteCardStatement); PreparedStatement updateLastChecked = connection.prepareStatement(updateLastCheckedStatement)) {
                     for (Locator card : cards.all()) {
                         String label = card.getAttribute("aria-label");
                         String name = card.locator("span.leading-tight").innerText();
@@ -129,19 +135,25 @@ public class Main {
 
                                 if (isPriceUpdated && isImageUpdated) {
                                     System.out.println("Both price and image updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice, storedImage);
+                                    Record record = new Record(name, price, "India", image, false, storedPrice, storedImage, false);
                                     sendToSlack(webhook, record);
                                 } else if (isPriceUpdated) {
                                     System.out.println("Price alone updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice, null);
+                                    Record record = new Record(name, price, "India", image, false, storedPrice, null, false);
                                     sendToSlack(webhook, record);
                                 } else if (isImageUpdated) {
                                     System.out.println("Image alone updated");
-                                    Record record = new Record(name, price, "India", image, false, null, storedImage);
+                                    Record record = new Record(name, price, "India", image, false, null, storedImage, false);
                                     sendToSlack(webhook, record);
                                 } else {
                                     System.out.println("No update observed for " + name);
                                 }
+
+                                updateLastChecked.setLong(1, currentMs);
+                                updateLastChecked.setString(2, name);
+                                updateLastChecked.setString(3, "India");
+
+                                updateLastChecked.execute();
 
                             } else {
 
@@ -151,12 +163,28 @@ public class Main {
                                 insert.setInt(2, price);
                                 insert.setString(3, image);
                                 insert.setString(4, "India");
+                                insert.setLong(5, currentMs);
 
                                 insert.executeUpdate();
 
-                                Record record = new Record(name, price, "India", image, true, null, null);
+                                Record record = new Record(name, price, "India", image, true, null, null, false);
                                 sendToSlack(webhook, record);
                             }
+                        }
+                    }
+
+                    lastCheckedNoUpdate.setString(1, "India");
+                    lastCheckedNoUpdate.setLong(2, currentMs);
+
+                    try (ResultSet result = lastCheckedNoUpdate.executeQuery()) {
+                        while (result.next()) {
+                            Record record = new Record(result.getString("name"), result.getInt("price"), result.getString("region"), result.getString("image"), false, null, null, true);
+                            sendToSlack(webhook, record);
+
+                            deleteCard.setString(1, result.getString("name"));
+                            deleteCard.setString(2, "India");
+
+                            deleteCard.execute();
                         }
                     }
                 }
@@ -182,7 +210,7 @@ public class Main {
         Map<String, Object> imageBlock = Map.of("type", "image", "image_url", record.getImage(), "alt_text", "Item Image");
         Map<String, Object> divider = Map.of("type", "divider");
 
-        Map<String, Object> body = Map.of("text", text, "blocks", List.of(divider, statusBlock, divider, textBlock, imageBlock));
+        Map<String, Object> body = Map.of("text", record.getStatus() + text, "blocks", List.of(divider, statusBlock, divider, textBlock, imageBlock));
 
         String json = new ObjectMapper().writeValueAsString(body);
 
@@ -202,10 +230,11 @@ public class Main {
         private String region;
         private String image;
         private boolean isNewItem = false;
+        private boolean isDeleted = false;
         private Integer oldPrice;
         private String oldImage;
 
-        Record(String name, Integer price, String region, String image, boolean isNewItem, Integer oldPrice, String oldImage) {
+        Record(String name, Integer price, String region, String image, boolean isNewItem, Integer oldPrice, String oldImage, boolean isDeleted) {
             this.name = name;
             this.price = price;
             this.region = region;
@@ -213,6 +242,7 @@ public class Main {
             this.isNewItem = isNewItem;
             this.oldPrice = oldPrice;
             this.oldImage = oldImage;
+            this.isDeleted = isDeleted;
         }
 
         public String getUpdate() {
@@ -242,6 +272,8 @@ public class Main {
         public String getStatus() {
             if (isNewItem) {
                 return ":new: *NEW ITEM ADDED!*\n";
+            } else if (isDeleted) {
+                return ":ghost-trash: *Item Deleted!*\n";
             } else {
                 return ":pencil2: *ITEM UPDATE*\n";
             }
