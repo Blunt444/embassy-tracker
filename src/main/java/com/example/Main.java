@@ -1,10 +1,13 @@
 package com.example;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.sql.Connection;
@@ -12,9 +15,14 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,16 +33,38 @@ import com.microsoft.playwright.BrowserType;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Playwright;
+import com.sun.net.httpserver.HttpServer;
 
 import io.github.cdimascio.dotenv.Dotenv;
 
 public class Main {
+
+    private static final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private static final ObjectMapper mapper = new ObjectMapper();
+
+    private static final AtomicBoolean scraperHealthy = new AtomicBoolean(true);
+    private static final AtomicLong lastScrapeMs = new AtomicLong(0);
 
     public static void main(String[] args) throws IOException, InterruptedException {
 
         Dotenv dotenv = Dotenv.configure().ignoreIfMissing().load();
         String dbUrl = dotenv.get("DB_URL");
         String webhook = dotenv.get("SLACK_WEBHOOK_URL");
+        String authJsonEnv = dotenv.get("AUTH_JSON");
+        String renderExternalUrl = dotenv.get("RENDER_EXTERNAL_URL");
+        String customPingURL = dotenv.get("HEALTH_PING_URL");
+        boolean isRender = "true".equalsIgnoreCase(dotenv.get("RENDER"));
+        boolean headless = isRender || "true".equalsIgnoreCase(dotenv.get("HEADLESS"));
+
+        int port = 10000;
+        String portEnv = dotenv.get("PORT");
+
+        if (portEnv != null && !portEnv.isBlank()) {
+            port = Integer.parseInt(portEnv.trim());
+        }
+
+        HttpServer server = startHealthServer(port);
+        System.out.println("Health server listening on port " + port);
 
         try (Playwright playwright = Playwright.create(); Connection connection = DriverManager.getConnection(dbUrl);) {
 
@@ -83,7 +113,14 @@ public class Main {
 
                 long currentMs = Instant.now().toEpochMilli();
 
-                try (PreparedStatement select = connection.prepareStatement(checkStatement); PreparedStatement insert = connection.prepareStatement(insertStatement); PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement); PreparedStatement updateImage = connection.prepareStatement(updateImageStatement); PreparedStatement lastCheckedNoUpdate = connection.prepareStatement(lastCheckedNoUpdateStatement); PreparedStatement deleteCard = connection.prepareStatement(deleteCardStatement); PreparedStatement updateLastChecked = connection.prepareStatement(updateLastCheckedStatement)) {
+                try (PreparedStatement select = connection.prepareStatement(checkStatement);
+                        PreparedStatement insert = connection.prepareStatement(insertStatement);
+                        PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement);
+                        PreparedStatement updateImage = connection.prepareStatement(updateImageStatement);
+                        PreparedStatement lastCheckedNoUpdate = connection
+                                .prepareStatement(lastCheckedNoUpdateStatement);
+                        PreparedStatement deleteCard = connection.prepareStatement(deleteCardStatement);
+                        PreparedStatement updateLastChecked = connection.prepareStatement(updateLastCheckedStatement)) {
                     for (Locator card : cards.all()) {
                         String label = card.getAttribute("aria-label");
                         String name = card.locator("span.leading-tight").innerText();
@@ -135,15 +172,18 @@ public class Main {
 
                                 if (isPriceUpdated && isImageUpdated) {
                                     System.out.println("Both price and image updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice, storedImage, false);
+                                    Record record = new Record(name, price, "India", image, false, storedPrice,
+                                            storedImage, false);
                                     sendToSlack(webhook, record);
                                 } else if (isPriceUpdated) {
                                     System.out.println("Price alone updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice, null, false);
+                                    Record record = new Record(name, price, "India", image, false, storedPrice, null,
+                                            false);
                                     sendToSlack(webhook, record);
                                 } else if (isImageUpdated) {
                                     System.out.println("Image alone updated");
-                                    Record record = new Record(name, price, "India", image, false, null, storedImage, false);
+                                    Record record = new Record(name, price, "India", image, false, null, storedImage,
+                                            false);
                                     sendToSlack(webhook, record);
                                 } else {
                                     System.out.println("No update observed for " + name);
@@ -178,7 +218,8 @@ public class Main {
 
                     try (ResultSet result = lastCheckedNoUpdate.executeQuery()) {
                         while (result.next()) {
-                            Record record = new Record(result.getString("name"), result.getInt("price"), result.getString("region"), result.getString("image"), false, null, null, true);
+                            Record record = new Record(result.getString("name"), result.getInt("price"),
+                                    result.getString("region"), result.getString("image"), false, null, null, true);
                             sendToSlack(webhook, record);
 
                             deleteCard.setString(1, result.getString("name"));
@@ -199,12 +240,46 @@ public class Main {
         }
     }
 
-    private static String imageKey(String link){
+    private static HttpServer startHealthServer(int port) throws IOException {
+        HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
+
+        server.createContext("/health", exchange -> {
+            boolean healthy = scraperHealthy.get();
+            int status = healthy ? 200 : 503;
+
+            String body = String.format("{\"status\":\"%s\",\"lastScrapeMs\":%d}",
+                    healthy ? "ok" : "unhealthy",
+                    lastScrapeMs.get()
+            );
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(status, bytes.length);
+            try(OutputStream os = exchange.getResponseBody()){
+                os.write(bytes);
+            }
+        });
+
+        server.createContext("/", exchange -> {
+            byte[] bytes = "Shop watcher running".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, bytes.length);
+            try(OutputStream os = exchange.getResponseBody()){
+                os.write(bytes);
+            }
+
+        });
+
+        server.setExecutor(Executors.newFixedThreadPool(2));
+        server.start();
+
+        return server;
+    }
+
+    private static String imageKey(String link) {
         String query = URI.create(link).getRawQuery();
 
-        if(query != null){
-            for(String part : query.split("&")){
-                if(part.startsWith("url=")){
+        if (query != null) {
+            for (String part : query.split("&")) {
+                if (part.startsWith("url=")) {
                     return part.substring(4);
                 }
             }
@@ -221,16 +296,18 @@ public class Main {
 
         Map<String, Object> statusBlock = Map.of("type", "section", "text", statusWords);
         Map<String, Object> textBlock = Map.of("type", "section", "text", words);
-        Map<String, Object> imageBlock = Map.of("type", "image", "image_url", record.getImage(), "alt_text", "Item Image");
+        Map<String, Object> imageBlock = Map.of("type", "image", "image_url", record.getImage(), "alt_text",
+                "Item Image");
         Map<String, Object> divider = Map.of("type", "divider");
 
-        Map<String, Object> body = Map.of("text", record.getStatus() + text, "blocks", List.of(divider, statusBlock, divider, textBlock, imageBlock));
+        Map<String, Object> body = Map.of("text", record.getStatus() + text, "blocks",
+                List.of(divider, statusBlock, divider, textBlock, imageBlock));
 
         String json = new ObjectMapper().writeValueAsString(body);
 
-        HttpClient client = HttpClient.newHttpClient();
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(webhook)).header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(json)).build();
+                .uri(URI.create(webhook)).header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json)).build();
 
         HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
 
@@ -248,7 +325,8 @@ public class Main {
         private Integer oldPrice;
         private String oldImage;
 
-        Record(String name, Integer price, String region, String image, boolean isNewItem, Integer oldPrice, String oldImage, boolean isDeleted) {
+        Record(String name, Integer price, String region, String image, boolean isNewItem, Integer oldPrice,
+                String oldImage, boolean isDeleted) {
             this.name = name;
             this.price = price;
             this.region = region;
