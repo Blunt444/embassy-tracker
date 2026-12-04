@@ -115,10 +115,21 @@ public class Main {
 
                 Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
                 cards.first().waitFor();
-                page.waitForTimeout(3000);
+
+                int previousCount = 0;
+                while(true){
+                    cards.last().scrollIntoViewIfNeeded();
+                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)");
+                    page.waitForTimeout(2500);
+
+                    int currentCount = cards.count();
+                    if(currentCount == previousCount){
+                        break;
+                    }
+                    previousCount = currentCount;
+                }
 
                 long currentMs = Instant.now().toEpochMilli();
-
                 System.out.println("Cards found in " + currentMs + " is " + cards.all().size());
 
                 try (PreparedStatement select = connection.prepareStatement(checkStatement);
