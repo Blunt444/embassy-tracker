@@ -7,23 +7,17 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
-import java.util.concurrent.Executor;
-import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -41,6 +35,8 @@ import io.github.cdimascio.dotenv.Dotenv;
 public class Main {
 
     private static final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final Pattern pricePattern = Pattern.compile("([\\d,]+) stamps?");
 
     public static void main(String[] args) throws IOException, InterruptedException {
 
@@ -61,211 +57,235 @@ public class Main {
         startHealthServer(port);
         System.out.println("Health server listening on port " + port);
 
-        if(renderExternalUrl != null && !renderExternalUrl.isBlank()){
+        if (renderExternalUrl != null && !renderExternalUrl.isBlank()) {
             startRandomPinger(renderExternalUrl + "/health");
         }
 
-        if(authJsonEnv != null && !authJsonEnv.isBlank()){
+        if (authJsonEnv != null && !authJsonEnv.isBlank()) {
             Files.writeString(Paths.get("auth.json"), authJsonEnv);
         }
 
-        try (Playwright playwright = Playwright.create(); Connection connection = DriverManager.getConnection(dbUrl);) {
+        String checkStatement = "SELECT * FROM items WHERE name = ? and region = ?";
+        String insertStatement = "INSERT INTO items (name,price,image,region,last_checked) VALUES (?,?,?,?,?)";
+        String updatePriceStatement = "UPDATE items SET price = ? WHERE name = ? AND region = ?";
+        String updateLastCheckedStatement = "UPDATE items SET last_checked = ? WHERE name = ? AND region = ?";
+        String updateImageStatement = "UPDATE items SET image = ? WHERE name = ? AND region = ?";
+        String lastCheckedNoUpdateStatement = "SELECT * FROM items WHERE region = ? AND last_checked IS DISTINCT FROM ?";
+        String deleteCardStatement = "DELETE FROM items WHERE name = ? AND region = ?";
 
-            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(isRender)
-                    .setArgs(List.of("--no-sandbox", "--disable-dev-shm-usage")));
+        while (true) {
+            try (Playwright playwright = Playwright.create();
+                    Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(isRender)
+                            .setArgs(List.of(
+                                    "--no-sandbox",
+                                    "--disable-dev-shm-usage",
+                                    "--disable-gpu",
+                                    "--disable-extensions",
+                                    "--disable-background-networking",
+                                    "--disable-default-apps",
+                                    "--disable-sync",
+                                    "--mute-audio",
+                                    "--no-first-run",
+                                    "--blink-settings=imagesEnabled=false",
+                                    "--js-flags=--max-old-space-size=64")));) {
 
-            Browser.NewContextOptions options = new Browser.NewContextOptions();
+                Browser.NewContextOptions options = new Browser.NewContextOptions();
 
-            if (Files.exists(Paths.get("auth.json"))) {
-                options.setStorageStatePath(Paths.get("auth.json"));
-            }
-
-            BrowserContext context = browser.newContext(options);
-            Page page = context.newPage();
-
-            page.navigate("https://embassy.hackclub.com/me/shop");
-
-            if (!isRender) {
-                System.out.println("Sign In");
-                page.waitForURL((CurrentURL) -> {
-                    return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
-                }, new Page.WaitForURLOptions().setTimeout(500000));
-
-                System.out.println("Signed In");
-                System.out.println(page.url() + "  " + page.title());
-            }
-
-            page.context().storageState(new BrowserContext.StorageStateOptions().setPath(Paths.get("auth.json")));
-
-            String checkStatement = "SELECT * FROM items WHERE name = ? and region = ?";
-            String insertStatement = "INSERT INTO items (name,price,image,region,last_checked) VALUES (?,?,?,?,?)";
-            String updatePriceStatement = "UPDATE items SET price = ? WHERE name = ? AND region = ?";
-            String updateLastCheckedStatement = "UPDATE items SET last_checked = ? WHERE name = ? AND region = ?";
-            String updateImageStatement = "UPDATE items SET image = ? WHERE name = ? AND region = ?";
-            String lastCheckedNoUpdateStatement = "SELECT * FROM items WHERE region = ? AND last_checked IS DISTINCT FROM ?";
-            String deleteCardStatement = "DELETE FROM items WHERE name = ? AND region = ?";
-
-            while (true) {
-
-                page.reload();
-
-                if (!page.url().startsWith("https://embassy.hackclub.com/me/shop")) {
-                    break;
+                if (Files.exists(Paths.get("auth.json"))) {
+                    options.setStorageStatePath(Paths.get("auth.json"));
                 }
 
-                Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
-                cards.first().waitFor();
+                try (BrowserContext context = browser.newContext(options);
+                        Connection connection = DriverManager.getConnection(dbUrl);) {
 
-                int previousCount = 0;
-                while(true){
-                    cards.last().scrollIntoViewIfNeeded();
-                    page.evaluate("window.scrollTo(0, document.body.scrollHeight)");
-                    page.waitForTimeout(2500);
+                    context.route("**/*", route -> {
+                        String type = route.request().resourceType();
+                        if ("image".equals(type) || "font".equals(type) || "media".equals(type)) {
+                            route.abort();
+                        } else {
+                            route.resume();
+                        }
+                    });
 
-                    int currentCount = cards.count();
-                    if(currentCount == previousCount){
+                    Page page = context.newPage();
+                    page.navigate("https://embassy.hackclub.com/me/shop");
+
+                    if (!isRender) {
+                        System.out.println("Sign In");
+                        page.waitForURL((CurrentURL) -> {
+                            return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
+                        }, new Page.WaitForURLOptions().setTimeout(500000));
+
+                        System.out.println("Signed In");
+                        System.out.println(page.url() + "  " + page.title());
+                    }
+
+                    page.context()
+                            .storageState(new BrowserContext.StorageStateOptions().setPath(Paths.get("auth.json")));
+
+                    if (!page.url().startsWith("https://embassy.hackclub.com/me/shop")) {
+                        System.out.println("Not on shop page " + page.url());
                         break;
                     }
-                    previousCount = currentCount;
-                }
 
-                long currentMs = Instant.now().toEpochMilli();
-                System.out.println("Cards found in " + currentMs + " is " + cards.all().size());
+                    Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
+                    cards.first().waitFor();
 
-                try (PreparedStatement select = connection.prepareStatement(checkStatement);
-                        PreparedStatement insert = connection.prepareStatement(insertStatement);
-                        PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement);
-                        PreparedStatement updateImage = connection.prepareStatement(updateImageStatement);
-                        PreparedStatement lastCheckedNoUpdate = connection
-                                .prepareStatement(lastCheckedNoUpdateStatement);
-                        PreparedStatement deleteCard = connection.prepareStatement(deleteCardStatement);
-                        PreparedStatement updateLastChecked = connection.prepareStatement(updateLastCheckedStatement)) {
-                    for (Locator card : cards.all()) {
-                        String label = card.getAttribute("aria-label");
-                        String name = card.locator("span.leading-tight").innerText();
+                    int previousCount = 0;
+                    while (true) {
+                        cards.last().scrollIntoViewIfNeeded();
+                        page.evaluate("window.scrollTo(0, document.body.scrollHeight)");
+                        page.waitForTimeout(2500);
 
-                        Matcher matcher = Pattern.compile("([\\d,]+) stamps?").matcher(label);
-                        int price = -1;
+                        int currentCount = cards.count();
+                        if (currentCount == previousCount) {
+                            break;
+                        }
+                        previousCount = currentCount;
+                    }
 
-                        if (matcher.find()) {
-                            price = Integer.parseInt(matcher.group(1));
+                    long currentMs = Instant.now().toEpochMilli();
+                    List<Locator> allCards = cards.all();
+                    System.out.println("Cards found in " + currentMs + " is " + allCards.size());
+
+                    try (PreparedStatement select = connection.prepareStatement(checkStatement);
+                            PreparedStatement insert = connection.prepareStatement(insertStatement);
+                            PreparedStatement updatePrice = connection.prepareStatement(updatePriceStatement);
+                            PreparedStatement updateImage = connection.prepareStatement(updateImageStatement);
+                            PreparedStatement lastCheckedNoUpdate = connection
+                                    .prepareStatement(lastCheckedNoUpdateStatement);
+                            PreparedStatement deleteCard = connection.prepareStatement(deleteCardStatement);
+                            PreparedStatement updateLastChecked = connection
+                                    .prepareStatement(updateLastCheckedStatement)) {
+                        for (Locator card : allCards) {
+                            String label = card.getAttribute("aria-label");
+                            String name = card.locator("span.leading-tight").innerText();
+
+                            Matcher matcher = pricePattern.matcher(label);
+                            int price = -1;
+
+                            if (matcher.find()) {
+                                price = Integer.parseInt(matcher.group(1));
+                            }
+
+                            String src = card.locator("img").getAttribute("src");
+                            String image = URI.create(page.url()).resolve(src).toString();
+
+                            select.setString(1, name);
+                            select.setString(2, "India");
+
+                            try (ResultSet result = select.executeQuery()) {
+                                if (result.next()) {
+                                    int storedPrice = result.getInt("price");
+                                    String storedImage = result.getString("image");
+
+                                    boolean isPriceUpdated = false;
+                                    boolean isImageUpdated = false;
+
+                                    if (price != storedPrice) {
+                                        System.out.println("New price : " + price + ", Old price: " + storedPrice);
+
+                                        updatePrice.setInt(1, price);
+                                        updatePrice.setString(2, name);
+                                        updatePrice.setString(3, "India");
+
+                                        updatePrice.executeUpdate();
+
+                                        isPriceUpdated = true;
+                                    }
+
+                                    if (!imageKey(image).equals(imageKey(storedImage))) {
+                                        System.out.println("Image changed");
+
+                                        updateImage.setString(1, image);
+                                        updateImage.setString(2, name);
+                                        updateImage.setString(3, "India");
+
+                                        updateImage.executeUpdate();
+
+                                        isImageUpdated = true;
+                                    }
+
+                                    if (isPriceUpdated && isImageUpdated) {
+                                        System.out.println("Both price and image updated");
+                                        Record record = new Record(name, price, "India", image, false, storedPrice,
+                                                storedImage, false);
+                                        sendToSlack(webhook, record);
+                                    } else if (isPriceUpdated) {
+                                        System.out.println("Price alone updated");
+                                        Record record = new Record(name, price, "India", image, false, storedPrice,
+                                                null,
+                                                false);
+                                        sendToSlack(webhook, record);
+                                    } else if (isImageUpdated) {
+                                        System.out.println("Image alone updated");
+                                        Record record = new Record(name, price, "India", image, false, null,
+                                                storedImage,
+                                                false);
+                                        sendToSlack(webhook, record);
+                                    } else {
+                                        System.out.println("No update observed for " + name);
+                                    }
+
+                                    updateLastChecked.setLong(1, currentMs);
+                                    updateLastChecked.setString(2, name);
+                                    updateLastChecked.setString(3, "India");
+
+                                    updateLastChecked.execute();
+
+                                } else {
+
+                                    System.out.println("New item is added");
+
+                                    insert.setString(1, name);
+                                    insert.setInt(2, price);
+                                    insert.setString(3, image);
+                                    insert.setString(4, "India");
+                                    insert.setLong(5, currentMs);
+
+                                    insert.executeUpdate();
+
+                                    Record record = new Record(name, price, "India", image, true, null, null, false);
+                                    sendToSlack(webhook, record);
+                                }
+                            }
                         }
 
-                        String src = card.locator("img").getAttribute("src");
-                        String image = URI.create(page.url()).resolve(src).toString();
+                        lastCheckedNoUpdate.setString(1, "India");
+                        lastCheckedNoUpdate.setLong(2, currentMs);
 
-                        select.setString(1, name);
-                        select.setString(2, "India");
-
-                        try (ResultSet result = select.executeQuery()) {
-                            if (result.next()) {
-                                int storedPrice = result.getInt("price");
-                                String storedImage = result.getString("image");
-
-                                boolean isPriceUpdated = false;
-                                boolean isImageUpdated = false;
-
-                                if (price != storedPrice) {
-                                    System.out.println("New price : " + price + ", Old price: " + storedPrice);
-
-                                    updatePrice.setInt(1, price);
-                                    updatePrice.setString(2, name);
-                                    updatePrice.setString(3, "India");
-
-                                    updatePrice.executeUpdate();
-
-                                    isPriceUpdated = true;
-                                }
-
-                                if (!imageKey(image).equals(imageKey(storedImage))) {
-                                    System.out.println("Image changed");
-
-                                    updateImage.setString(1, image);
-                                    updateImage.setString(2, name);
-                                    updateImage.setString(3, "India");
-
-                                    updateImage.executeUpdate();
-
-                                    isImageUpdated = true;
-                                }
-
-                                if (isPriceUpdated && isImageUpdated) {
-                                    System.out.println("Both price and image updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice,
-                                            storedImage, false);
-                                    sendToSlack(webhook, record);
-                                } else if (isPriceUpdated) {
-                                    System.out.println("Price alone updated");
-                                    Record record = new Record(name, price, "India", image, false, storedPrice, null,
-                                            false);
-                                    sendToSlack(webhook, record);
-                                } else if (isImageUpdated) {
-                                    System.out.println("Image alone updated");
-                                    Record record = new Record(name, price, "India", image, false, null, storedImage,
-                                            false);
-                                    sendToSlack(webhook, record);
-                                } else {
-                                    System.out.println("No update observed for " + name);
-                                }
-
-                                updateLastChecked.setLong(1, currentMs);
-                                updateLastChecked.setString(2, name);
-                                updateLastChecked.setString(3, "India");
-
-                                updateLastChecked.execute();
-
-                            } else {
-
-                                System.out.println("New item is added");
-
-                                insert.setString(1, name);
-                                insert.setInt(2, price);
-                                insert.setString(3, image);
-                                insert.setString(4, "India");
-                                insert.setLong(5, currentMs);
-
-                                insert.executeUpdate();
-
-                                Record record = new Record(name, price, "India", image, true, null, null, false);
+                        try (ResultSet result = lastCheckedNoUpdate.executeQuery()) {
+                            while (result.next()) {
+                                Record record = new Record(result.getString("name"), result.getInt("price"),
+                                        result.getString("region"), result.getString("image"), false, null, null, true);
                                 sendToSlack(webhook, record);
+
+                                deleteCard.setString(1, result.getString("name"));
+                                deleteCard.setString(2, "India");
+
+                                deleteCard.execute();
                             }
                         }
                     }
-
-                    lastCheckedNoUpdate.setString(1, "India");
-                    lastCheckedNoUpdate.setLong(2, currentMs);
-
-                    try (ResultSet result = lastCheckedNoUpdate.executeQuery()) {
-                        while (result.next()) {
-                            Record record = new Record(result.getString("name"), result.getInt("price"),
-                                    result.getString("region"), result.getString("image"), false, null, null, true);
-                            sendToSlack(webhook, record);
-
-                            deleteCard.setString(1, result.getString("name"));
-                            deleteCard.setString(2, "India");
-
-                            deleteCard.execute();
-                        }
-                    }
                 }
-                System.out.println("Waiting for timeout");
-                page.waitForTimeout(300000);
+            } catch (Exception e) {
+                System.out.println("Error: " + e.getMessage());
             }
 
-            // System.out.println("Press enter to close");
-            // System.in.read();
-        } catch (SQLException e) {
-            System.out.println("Database connection error + " + e.getMessage());
+            System.out.println("Waiting for timeout");
+            Thread.sleep(300000);
         }
+
+        System.exit(1);
     }
 
     private static void startHealthServer(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
 
-        server.createContext("/" , exchange -> {
+        server.createContext("/", exchange -> {
             byte[] bytes = "ok".getBytes();
             exchange.sendResponseHeaders(200, bytes.length);
-            try(OutputStream os = exchange.getResponseBody()) {
+            try (OutputStream os = exchange.getResponseBody()) {
                 os.write(bytes);
             }
         });
@@ -273,16 +293,16 @@ public class Main {
         server.start();
     }
 
-    private static void startRandomPinger(String url){
-        new Thread(() -> {
+    private static void startRandomPinger(String url) {
+        Thread t = new Thread(() -> {
             Random random = new Random();
 
-            while(true){
+            while (true) {
                 try {
                     int pings = 2 + random.nextInt(2);
                     int slotMs = 60_000 / pings;
 
-                    for(int ping = 0; ping < pings; ping++){
+                    for (int ping = 0; ping < pings; ping++) {
                         int delay = random.nextInt(slotMs);
                         Thread.sleep(delay);
 
@@ -297,7 +317,10 @@ public class Main {
                     System.out.println("Ping failed: " + e.getMessage());
                 }
             }
-        }).start();
+        });
+
+        t.setDaemon(true);
+        t.start();
     }
 
     private static String imageKey(String link) {
@@ -329,7 +352,7 @@ public class Main {
         Map<String, Object> body = Map.of("text", record.getStatus() + text, "blocks",
                 List.of(divider, statusBlock, divider, textBlock, imageBlock));
 
-        String json = new ObjectMapper().writeValueAsString(body);
+        String json = mapper.writeValueAsString(body);
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(webhook)).header("Content-Type", "application/json")
