@@ -115,8 +115,11 @@ public class Main {
 
                 Locator cards = page.locator("button[data-slot='dialog-trigger'][aria-label*=' stamp']");
                 cards.first().waitFor();
+                page.waitForTimeout(3000);
 
                 long currentMs = Instant.now().toEpochMilli();
+
+                System.out.println("Cards found in " + currentMs + " is " + cards.all().size());
 
                 try (PreparedStatement select = connection.prepareStatement(checkStatement);
                         PreparedStatement insert = connection.prepareStatement(insertStatement);

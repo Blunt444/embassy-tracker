@@ -34,7 +34,11 @@ The data are stored in **Supabase**.
  ```dotenv
    DB_URL=jdbc:postgresql://HOST:5432/postgres?user=YOUR_USER&password=YOUR_PASSWORD&sslmode=require
    SLACK_WEBHOOK_URL=your_slack_webhook_url
+
+   if hosting it then add:
+   AUTH_JSON=your_json(needs to be copied by running it in your local computer once)
    ```
+
 
 5. Run the following command
 ```bash
