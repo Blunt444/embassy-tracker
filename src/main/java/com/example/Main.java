@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -40,10 +41,6 @@ import io.github.cdimascio.dotenv.Dotenv;
 public class Main {
 
     private static final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
-    private static final ObjectMapper mapper = new ObjectMapper();
-
-    private static final AtomicBoolean scraperHealthy = new AtomicBoolean(true);
-    private static final AtomicLong lastScrapeMs = new AtomicLong(0);
 
     public static void main(String[] args) throws IOException, InterruptedException {
 
@@ -52,9 +49,7 @@ public class Main {
         String webhook = dotenv.get("SLACK_WEBHOOK_URL");
         String authJsonEnv = dotenv.get("AUTH_JSON");
         String renderExternalUrl = dotenv.get("RENDER_EXTERNAL_URL");
-        String customPingURL = dotenv.get("HEALTH_PING_URL");
         boolean isRender = "true".equalsIgnoreCase(dotenv.get("RENDER"));
-        boolean headless = isRender || "true".equalsIgnoreCase(dotenv.get("HEADLESS"));
 
         int port = 10000;
         String portEnv = dotenv.get("PORT");
@@ -63,12 +58,21 @@ public class Main {
             port = Integer.parseInt(portEnv.trim());
         }
 
-        HttpServer server = startHealthServer(port);
+        startHealthServer(port);
         System.out.println("Health server listening on port " + port);
+
+        if(renderExternalUrl != null && !renderExternalUrl.isBlank()){
+            startRandomPinger(renderExternalUrl + "/health");
+        }
+
+        if(authJsonEnv != null && !authJsonEnv.isBlank()){
+            Files.writeString(Paths.get("auth.json"), authJsonEnv);
+        }
 
         try (Playwright playwright = Playwright.create(); Connection connection = DriverManager.getConnection(dbUrl);) {
 
-            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(false));
+            Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(isRender)
+                    .setArgs(List.of("--no-sandbox", "--disable-dev-shm-usage")));
 
             Browser.NewContextOptions options = new Browser.NewContextOptions();
 
@@ -81,14 +85,15 @@ public class Main {
 
             page.navigate("https://embassy.hackclub.com/me/shop");
 
-            System.out.println("Sign In");
+            if (!isRender) {
+                System.out.println("Sign In");
+                page.waitForURL((CurrentURL) -> {
+                    return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
+                }, new Page.WaitForURLOptions().setTimeout(500000));
 
-            page.waitForURL((CurrentURL) -> {
-                return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
-            }, new Page.WaitForURLOptions().setTimeout(500000));
-
-            System.out.println("Signed In");
-            System.out.println(page.url() + "  " + page.title());
+                System.out.println("Signed In");
+                System.out.println(page.url() + "  " + page.title());
+            }
 
             page.context().storageState(new BrowserContext.StorageStateOptions().setPath(Paths.get("auth.json")));
 
@@ -240,38 +245,45 @@ public class Main {
         }
     }
 
-    private static HttpServer startHealthServer(int port) throws IOException {
+    private static void startHealthServer(int port) throws IOException {
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
 
-        server.createContext("/health", exchange -> {
-            boolean healthy = scraperHealthy.get();
-            int status = healthy ? 200 : 503;
-
-            String body = String.format("{\"status\":\"%s\",\"lastScrapeMs\":%d}",
-                    healthy ? "ok" : "unhealthy",
-                    lastScrapeMs.get()
-            );
-            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-            exchange.getResponseHeaders().set("Content-Type", "application/json");
-            exchange.sendResponseHeaders(status, bytes.length);
-            try(OutputStream os = exchange.getResponseBody()){
-                os.write(bytes);
-            }
-        });
-
-        server.createContext("/", exchange -> {
-            byte[] bytes = "Shop watcher running".getBytes(StandardCharsets.UTF_8);
+        server.createContext("/" , exchange -> {
+            byte[] bytes = "ok".getBytes();
             exchange.sendResponseHeaders(200, bytes.length);
-            try(OutputStream os = exchange.getResponseBody()){
+            try(OutputStream os = exchange.getResponseBody()) {
                 os.write(bytes);
             }
-
         });
 
-        server.setExecutor(Executors.newFixedThreadPool(2));
         server.start();
+    }
 
-        return server;
+    private static void startRandomPinger(String url){
+        new Thread(() -> {
+            Random random = new Random();
+
+            while(true){
+                try {
+                    int pings = 2 + random.nextInt(2);
+                    int slotMs = 60_000 / pings;
+
+                    for(int ping = 0; ping < pings; ping++){
+                        int delay = random.nextInt(slotMs);
+                        Thread.sleep(delay);
+
+                        HttpRequest req = HttpRequest.newBuilder().uri(URI.create(url)).GET().build();
+                        HttpResponse<Void> res = client.send(req, HttpResponse.BodyHandlers.discarding());
+                        System.out.println("Health Ping: " + res.statusCode());
+
+                        Thread.sleep(slotMs - delay);
+                    }
+
+                } catch (Exception e) {
+                    System.out.println("Ping failed: " + e.getMessage());
+                }
+            }
+        }).start();
     }
 
     private static String imageKey(String link) {
