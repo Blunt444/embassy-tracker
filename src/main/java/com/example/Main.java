@@ -44,8 +44,7 @@ public class Main {
         String dbUrl = dotenv.get("DB_URL");
         String webhook = dotenv.get("SLACK_WEBHOOK_URL");
         String authJsonEnv = dotenv.get("AUTH_JSON");
-        String renderExternalUrl = dotenv.get("RENDER_EXTERNAL_URL");
-        boolean isRender = "true".equalsIgnoreCase(dotenv.get("RENDER"));
+        boolean isHeadless = "true".equalsIgnoreCase(dotenv.get("HEADLESS", "false"));
 
         int port = 10000;
         String portEnv = dotenv.get("PORT");
@@ -54,12 +53,12 @@ public class Main {
             port = Integer.parseInt(portEnv.trim());
         }
 
-        startHealthServer(port);
-        System.out.println("Health server listening on port " + port);
+        // startHealthServer(port);
+        // System.out.println("Health server listening on port " + port);
 
-        if (renderExternalUrl != null && !renderExternalUrl.isBlank()) {
-            startRandomPinger(renderExternalUrl + "/health");
-        }
+        // if (renderExternalUrl != null && !renderExternalUrl.isBlank()) {
+        // startRandomPinger(renderExternalUrl + "/health");
+        // }
 
         if (authJsonEnv != null && !authJsonEnv.isBlank()) {
             Files.writeString(Paths.get("auth.json"), authJsonEnv);
@@ -75,19 +74,10 @@ public class Main {
 
         while (true) {
             try (Playwright playwright = Playwright.create();
-                    Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(isRender)
+                    Browser browser = playwright.chromium().launch(new BrowserType.LaunchOptions().setHeadless(isHeadless)
                             .setArgs(List.of(
                                     "--no-sandbox",
-                                    "--disable-dev-shm-usage",
-                                    "--disable-gpu",
-                                    "--disable-extensions",
-                                    "--disable-background-networking",
-                                    "--disable-default-apps",
-                                    "--disable-sync",
-                                    "--mute-audio",
-                                    "--no-first-run",
-                                    "--blink-settings=imagesEnabled=false",
-                                    "--js-flags=--max-old-space-size=64")));) {
+                                    "--disable-dev-shm-usage")));) {
 
                 Browser.NewContextOptions options = new Browser.NewContextOptions();
 
@@ -110,14 +100,14 @@ public class Main {
                     Page page = context.newPage();
                     page.navigate("https://embassy.hackclub.com/me/shop");
 
-                    if (!isRender) {
-                        System.out.println("Sign In");
-                        page.waitForURL((CurrentURL) -> {
-                            return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
-                        }, new Page.WaitForURLOptions().setTimeout(500000));
+                    if (!isHeadless) {
+                    System.out.println("Sign In");
+                    page.waitForURL((CurrentURL) -> {
+                    return CurrentURL.startsWith("https://embassy.hackclub.com/me/shop");
+                    }, new Page.WaitForURLOptions().setTimeout(500000));
 
-                        System.out.println("Signed In");
-                        System.out.println(page.url() + "  " + page.title());
+                    System.out.println("Signed In");
+                    System.out.println(page.url() + " " + page.title());
                     }
 
                     page.context()

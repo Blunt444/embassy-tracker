@@ -4,6 +4,11 @@ It looks for shop cards and gets all the available cards from **Indian** region 
 
 The data are stored in **Supabase**. 
 
+# zine
+![zine cover](images/zine.jpg)
+
+The pdf format of the zine is available in**/images**
+
 ## Prerequisites
 - Java 17 or later and Maven
 - A hack club account with access to the shop.
@@ -48,6 +53,11 @@ The data are stored in **Supabase**.
 6. On the first run, sign in in the browser window. Your session is saved to `auth.json` be careful not to leak it anywhere.
 
 > **Warning:** Never commit `.env` or `auth.json`. They give access to your database, Slack channel and Hack Club account.
+
+
+# Photos from project in live
+![demo 1](images/demo1.png)
+![demo 2](images/demo2.png)
 
 ## License
 This project is licensed under the MIT License. See the [LICENSE](LICENSE) file.
